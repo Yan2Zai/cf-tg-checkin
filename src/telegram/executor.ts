@@ -1146,7 +1146,10 @@ export async function executeTask(
 
   if (!replyId) {
     // ② 文本类最后一步 / 配了关键词：等到超时为止；③ 纯点击收尾：短补抓 3 秒
-    const fullDeadline = Math.min(interactiveDeadline(), stepWaitDeadline(), deadline);
+    // 最后一步的回复按任务超时等（interactiveDeadline），不用 stepWait 封顶：
+    // stepWait 管的是中间步骤等菜单，最后一步的回包要等到任务自己的超时，
+    // 否则回包慢的机器人会被漏掉（只等 15 秒的话，28 秒才回的文本就抓不到）。
+    const fullDeadline = Math.min(interactiveDeadline(), deadline);
     const shortDeadline = Math.min(fullDeadline, Date.now() + Math.min(3_000, stepDelayMs + 2_000));
     const replyDeadline = textLikeLastStep || wantsKeyword ? fullDeadline : shortDeadline;
 
