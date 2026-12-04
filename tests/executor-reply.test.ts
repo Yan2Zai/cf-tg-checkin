@@ -6,7 +6,7 @@
  */
 import assert from "node:assert/strict";
 import { test } from "./harness.ts";
-import { executeTask, isFinalCallback } from "../src/telegram/executor.ts";
+import { executeTask, isFinalCallback, pickLateReply } from "../src/telegram/executor.ts";
 import type { Task } from "../src/types.ts";
 
 const MULTI_LINE = "签到成功！\n当前积分 3 点";
@@ -329,4 +329,63 @@ test("执行器：回调已是最终结论（✔️ Done!）时不补抓后续�
   assert.equal(isFinalCallback("签到中..."), false);
   assert.equal(isFinalCallback("正在处理签到……"), false);
   assert.equal(isFinalCallback(""), false);
+});
+
+/** 收尾补读 pickLateReply：任务 00:05:54 开始、00:06:26 收尾，花海云的文字 00:06:27 才到 */
+const RUN_START = Date.parse("2026-12-04T00:05:54+08:00");
+const RUN_END = Date.parse("2026-12-04T00:06:26+08:00");
+const toSec = (ms: number) => Math.floor(ms / 1000);
+const lateMsg = (over: Record<string, unknown> = {}) => ({
+  id: 900,
+  date: toSec(Date.parse("2026-12-04T00:06:27+08:00")),
+  out: false,
+  message: "签到成功，获得 175 MB 流量。",
+  ...over,
+});
+
+test("收尾补读：收尾后不久到达的文字能挑中", () => {
+  const found = pickLateReply([lateMsg()], RUN_START, RUN_END);
+  assert.ok(found, "收尾后 1 秒到的文字应挑中");
+  assert.equal(found?.id, 900);
+});
+
+test("收尾补读：任务开始前的旧消息不算", () => {
+  const found = pickLateReply(
+    [lateMsg({ id: 800, date: toSec(Date.parse("2026-12-03T23:19:34+08:00")), message: "流量使用情况" })],
+    RUN_START,
+    RUN_END,
+  );
+  assert.equal(found, null, "开始前的消息即使有正文也不算");
+});
+
+test("收尾补读：自己发的命令不算", () => {
+  const found = pickLateReply([lateMsg({ out: true, message: "/checkin" })], RUN_START, RUN_END);
+  assert.equal(found, null, "out 的消息是我们自己发的命令");
+});
+
+test("收尾补读：空正文的消息不算", () => {
+  const found = pickLateReply([lateMsg({ message: "   " })], RUN_START, RUN_END);
+  assert.equal(found, null, "纯媒体/空正文不能当签到回复");
+});
+
+test("收尾补读：宽限之后才到的消息不算", () => {
+  const found = pickLateReply(
+    [lateMsg({ date: toSec(RUN_END + 121_000) })],
+    RUN_START,
+    RUN_END,
+  );
+  assert.equal(found, null, "收尾 120 秒后才到的很可能是之后手动操作引来的回复");
+});
+
+test("收尾补读：多条时取 id 最小的第一条", () => {
+  const found = pickLateReply(
+    [
+      lateMsg({ id: 901, date: toSec(Date.parse("2026-12-04T00:06:30+08:00")), message: "第二条" }),
+      lateMsg({ id: 900 }),
+    ],
+    RUN_START,
+    RUN_END,
+  );
+  assert.equal(found?.id, 900, "第一条才是晚到的签到回复");
+  assert.equal(found?.message, "签到成功，获得 175 MB 流量。");
 });

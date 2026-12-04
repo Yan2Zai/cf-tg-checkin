@@ -249,6 +249,42 @@ export function pickFirstPeerReply<T extends { id: number; out?: boolean; messag
   return best;
 }
 
+/**
+ * 收尾补读的宽限（毫秒）：执行器收尾后这么久内到达的文字消息才算「晚到的签到回复」。
+ * 法拉利的回包晚 28 秒、花海云的晚 33 秒，120 秒够盖住这类慢 bot；
+ * 再晚的很可能是之后手动操作引来的回复，不能算进这次签到。
+ */
+export const BACKFILL_GRACE_MS = 120_000;
+
+/**
+ * 收尾补读：从近期消息里挑「任务开始后、收尾后不久到达的第一条对方文字消息」。
+ *
+ * 执行器收尾时的最后一查只覆盖收尾前到达的消息；机器人回包比收尾晚到几秒，
+ * run 记录里 reply 就是空的，面板只能显示「bot 未返回文字消息」。
+ * finalize 时再读一次近期消息，把这条晚到的文字补进 reply。
+ *
+ * 只认对方发的、有正文的、时间在 [runStartMs, runEndMs + graceMs] 内的第一条；
+ * 自己发的命令（out）不算；窗口之外的（之后手动点的查看流量之类）不算。
+ * date 是 Telegram 的秒级时间戳。
+ */
+export function pickLateReply<T extends { id: number; date?: number; out?: boolean; message?: string }>(
+  messages: T[],
+  runStartMs: number,
+  runEndMs: number,
+  graceMs: number = BACKFILL_GRACE_MS,
+): T | null {
+  let best: T | null = null;
+  for (const message of messages) {
+    if (message.out) continue;
+    const body = (message.message ?? "").trim();
+    if (!body) continue;
+    const at = (message.date ?? 0) * 1000;
+    if (at < runStartMs || at > runEndMs + graceMs) continue;
+    if (!best || message.id < best.id) best = message;
+  }
+  return best;
+}
+
 export interface ButtonInfo {
   row: number;
   column: number;

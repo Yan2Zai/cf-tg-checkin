@@ -115,12 +115,34 @@ function seed(db: DatabaseSync, taskCount: number): number[] {
   return ids;
 }
 
-function makeService(db: DatabaseSync, backend: SqlBackend) {
+function makeService(db: DatabaseSync, backend: SqlBackend, client: Record<string, unknown> = replyingClient()) {
   const store = new Store(backend, "yanneo20");
   const service = new AgentService(store, {} as Env, new MemoryLock());
   const cache = (service as unknown as { cachedClients: Map<string, { client: unknown; key: string; touchedAt: number }> }).cachedClients;
-  cache.set("yanneo20", { client: replyingClient(), key: "111111:session-dummy", touchedAt: Date.now() });
+  cache.set("yanneo20", { client, key: "111111:session-dummy", touchedAt: Date.now() });
   return { store, service };
+}
+
+/** 只读历史的假客户端：getMessages 返回预设的消息（带秒级 date），不发消息 */
+function historyClient(messages: Array<{ id: number; date: number; out: boolean; message: string }>) {
+  const calls = { getMessages: 0 };
+  return {
+    calls,
+    connected: true,
+    session: { save: () => "", _entities: new Map() },
+    getEntity: async () => ({}),
+    getDialogs: async () => [],
+    getPeerId: async () => 1,
+    getMessages: async () => {
+      calls.getMessages += 1;
+      return messages.slice();
+    },
+    sendMessage: async () => {
+      throw new Error("补读只读历史，不应发消息");
+    },
+    deleteMessages: async () => undefined,
+    disconnect: async () => undefined,
+  };
 }
 
 async function callFinalize(
@@ -271,4 +293,92 @@ test("postRun：续费结果合入当天汇总，finalize 后续费不丢", asyn
   const second = await callFinalize(service);
   assert.equal(second.status, 200);
   assert.equal(getSummary(db)?.renewals?.length, 1, "重复 finalize 不应让续费翻倍");
+});
+
+test("finalize-run 收尾补读：签到回复为空时，从 peer 近期消息补一条晚到的文字", async () => {
+  const db = new DatabaseSync(":memory:");
+  const [idA] = seed(db, 1);
+  const now = Date.now();
+  const put = db.prepare("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value");
+  // 任务今天跑过，但执行器收尾时文字还没到：签到步回复为空
+  put.run(
+    `acct:yanneo20:run:${idA}:outcome`,
+    JSON.stringify({
+      ok: true,
+      replyText: null,
+      replyFullText: null,
+      allReplies: [],
+      stepReplies: [null, null],
+      stepCallbackOnly: [false, false],
+      at: now,
+      durationMs: 30000,
+    }),
+  );
+  db.prepare("UPDATE tasks SET last_run_at = ?, last_result = 'ok', last_message = '执行完成' WHERE id = ?").run(now, idA);
+  // 聊天记录：收尾后 1 秒 bot 才回文字；之前只有旧消息，自己发的命令不算
+  const client = historyClient([
+    { id: 800, date: Math.floor((now - 3600_000) / 1000), out: false, message: "上一条旧消息" },
+    { id: 900, date: Math.floor((now + 1000) / 1000), out: false, message: "签到成功，获得 175 MB 流量。" },
+    { id: 901, date: Math.floor((now + 2000) / 1000), out: true, message: "/checkin" },
+  ]);
+  const { backend } = countingBackend(db);
+  const { service } = makeService(db, backend, client);
+
+  const res = await callFinalize(service);
+  assert.equal(res.status, 200);
+  assert.equal(res.data.merged, 1);
+  assert.equal(client.calls.getMessages, 1, "只需要一次回读");
+  const summary = JSON.parse(getKvRaw(db, "acct:yanneo20:report:lastRunSummary")!) as {
+    results: Array<{ botUsername: string; reply: string; via: string }>;
+  };
+  assert.equal(summary.results.length, 1);
+  assert.equal(summary.results[0].reply, "签到成功，获得 175 MB 流量。", "晚到的文字应补进汇总 reply");
+  assert.equal(summary.results[0].via, "按钮点击", "补读的文字只补 reply，via 仍记原来的按钮点击");
+  const stored = JSON.parse(getKvRaw(db, `acct:yanneo20:run:${idA}:outcome`)!) as {
+    stepReplies: Array<string | null>;
+    replyBackfilled: boolean;
+  };
+  assert.equal(stored.stepReplies[1], "签到成功，获得 175 MB 流量。", "补上的文字应写回 run 记录的签到步");
+  assert.equal(stored.replyBackfilled, true);
+
+  // 再调一次 finalize：回复已补上，不再回读、不重复
+  const second = await callFinalize(service);
+  assert.equal(second.status, 200);
+  assert.equal(client.calls.getMessages, 1, "重复 finalize 不应再回读");
+});
+
+test("finalize-run 收尾补读：已有回复时不覆盖、不回读", async () => {
+  const db = new DatabaseSync(":memory:");
+  const [idA] = seed(db, 1);
+  const now = Date.now();
+  const put = db.prepare("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value");
+  put.run(
+    `acct:yanneo20:run:${idA}:outcome`,
+    JSON.stringify({
+      ok: true,
+      replyText: "签到成功",
+      replyFullText: "签到成功",
+      allReplies: ["签到成功"],
+      stepReplies: [null, "签到成功"],
+      stepCallbackOnly: [false, false],
+      at: now,
+      durationMs: 30000,
+    }),
+  );
+  db.prepare("UPDATE tasks SET last_run_at = ?, last_result = 'ok', last_message = '执行完成' WHERE id = ?").run(now, idA);
+  const client = historyClient([
+    { id: 900, date: Math.floor((now + 1000) / 1000), out: false, message: "另一条晚到的文字" },
+  ]);
+  const { backend } = countingBackend(db);
+  const { service } = makeService(db, backend, client);
+
+  const res = await callFinalize(service);
+  assert.equal(res.status, 200);
+  assert.equal(res.data.merged, 1);
+  assert.equal(client.calls.getMessages, 0, "没有空回复的任务时 finalize 不连 Telegram");
+  const summary = JSON.parse(getKvRaw(db, "acct:yanneo20:report:lastRunSummary")!) as {
+    results: Array<{ botUsername: string; reply: string; via: string }>;
+  };
+  assert.equal(summary.results[0].reply, "签到成功", "已有的回复不应被晚到的文字覆盖");
+  assert.equal(summary.results[0].via, "消息回复");
 });

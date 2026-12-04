@@ -57,7 +57,7 @@ import {
   webhookUrlFromToken,
 } from "./notify/webhook";
 import { createTgClient, createTgClientOnDc, errorMessage, isConnectionError, migrateDcFromError } from "./telegram/client";
-import { classifyPeer, executeTask, normalizeHistoryMessages, parseHistoryRequest, resolveEntity, type ExecHooks, type HistoryRequest } from "./telegram/executor";
+import { BACKFILL_GRACE_MS, classifyPeer, executeTask, normalizeHistoryMessages, oneLine, parseHistoryRequest, pickLateReply, resolveEntity, type ExecHooks, type HistoryRequest } from "./telegram/executor";
 import { runRenewal, beijingDate, type RenewalResult } from "./renew";
 import {
   buildExpiryWarnings,
@@ -169,6 +169,8 @@ export interface StoredRunOutcome {
   at?: number;
   /** 本次执行耗时（毫秒），finalize 重建汇总行用；老数据没有 */
   durationMs?: number | null;
+  /** 收尾补读补上的回复：签到文字是 finalize 时回读补的，不是执行时实时收到的 */
+  replyBackfilled?: boolean;
 }
 
 /**
@@ -186,6 +188,14 @@ export interface StoredRunOutcome {
  * myinfo 回复是从最终回复（弹窗回调）兜底来的——不是一条真的信息回复，
  * 上层收到续费现读的信息回复时可以用它补上。新数据没抓到就留空，不标这个。
  */
+/** 签到步在 steps 里的下标：最后一步是追加的 /myinfo 类命令时，签到步是倒数第二步 */
+function signInStepIndex(steps: Task["steps"]): number {
+  const lastStep = steps[steps.length - 1];
+  const isInfoStep =
+    lastStep?.type === "text" && INFO_COMMANDS.has((lastStep.text ?? "").trim().toLowerCase());
+  return isInfoStep ? steps.length - 2 : steps.length - 1;
+}
+
 export function resolveTaskReplies(
   steps: Task["steps"],
   stored: StoredRunOutcome | null,
@@ -213,7 +223,7 @@ export function resolveTaskReplies(
   // 签到回复：签到步（追加指令之前最后一步）的回复；没抓到就留空，
   // 不往前找、不回退到 allReplies[0]（那就是 myinfo 回复）
   let reply = "";
-  const signInIndex = isInfoStep ? steps.length - 2 : steps.length - 1;
+  const signInIndex = signInStepIndex(steps);
   if (stepReplies && signInIndex >= 0) {
     reply = (stepReplies[signInIndex] ?? "").trim();
   } else if (!stepReplies && !isInfoStep) {
@@ -1895,7 +1905,11 @@ export class AgentService {
       // 签到回复前面加「【仅回调】」，面板和推送都能看见；via 也如实记成按钮点击。
       const callbackOnly = signInCallbackOnly && status !== "failed";
       const reply = callbackOnly && signInReply ? `【仅回调】${signInReply}` : signInReply;
-      const hasRealText = Boolean(myinfoReply) || (Boolean(signInReply) && !callbackOnly);
+      // 收尾补读补上的签到回复不算「实时收到的文字」：via 仍记原来的「按钮点击」
+      // （补读的文字只补 reply，不改任务实际是点按钮完成的这个事实；
+      // myinfo 回复是实时收到的，不受这条影响）。
+      const signInLive = Boolean(signInReply) && !callbackOnly && !stored?.replyBackfilled;
+      const hasRealText = Boolean(myinfoReply) || signInLive;
       // 入库过滤：信息回复里的密码行不进汇总（面板原样展示会把密码露出来）；
       // 只删密码行，余额/到期时间不动，续费读余额也不受影响。
       out.push({
@@ -2059,6 +2073,101 @@ export class AgentService {
   }
 
   /**
+   * 收尾补读：finalize 时，给签到回复为空的任务从 peer 近期消息里补一条晚到的文字回复。
+   *
+   * 触发条件（缺一不可）：单目标（多目标的 outcome 是各目标回复拼成的串，无法按目标归属）；
+   * 有本次运行的 outcome，且有 stepReplies（新数据才能按步骤归属到签到步）；
+   * 按 resolveTaskReplies 算出的签到回复为空；outcome 有 at 与 durationMs
+   * （没有就定不出「任务开始后」的窗口）。
+   *
+   * 补读只读不写 Telegram：一次 withClient 内按任务拉近期消息（limit 12），
+   * 用 pickLateReply 挑任务开始后、收尾后宽限内到达的第一条对方文字消息；
+   * 挑中了才把 outcome 的签到步回复、replyText/replyFullText 补上并写回 kv，
+   * 没挑中不碰 outcome；myinfo 回复不动。失败的任务只记一条 warn 日志，
+   * 不影响其他任务与汇总；整个补读失败也不影响 finalize 合并汇总。
+   * 没任务需要补读时不连 Telegram，finalize 保持轻请求。
+   */
+  private async backfillLateReplies(
+    tasks: Task[],
+    preloaded: Map<number, StoredRunOutcome | null>,
+  ): Promise<void> {
+    const pending: Array<{
+      task: Task;
+      stored: StoredRunOutcome;
+      signInIndex: number;
+      runStartMs: number;
+      runEndMs: number;
+    }> = [];
+    for (const task of tasks) {
+      if ((task.targets?.length ?? 1) > 1) continue;
+      const stored = preloaded.get(task.id) ?? null;
+      if (!stored?.stepReplies) continue;
+      if (resolveTaskReplies(task.steps, stored).reply) continue;
+      const signInIndex = signInStepIndex(task.steps);
+      if (signInIndex < 0) continue;
+      if (typeof stored.at !== "number" || typeof stored.durationMs !== "number") continue;
+      pending.push({
+        task,
+        stored,
+        signInIndex,
+        runStartMs: stored.at - stored.durationMs,
+        runEndMs: stored.at,
+      });
+    }
+    if (!pending.length) return;
+    try {
+      await this.withClient(this.store.getAccountId(), async (client) => {
+        for (const item of pending) {
+          try {
+            const entity = await resolveEntity(client, item.task.target);
+            const messages = (await client.getMessages(entity as never, { limit: 12 })) as Api.Message[];
+            const found = pickLateReply(messages, item.runStartMs, item.runEndMs, BACKFILL_GRACE_MS);
+            if (!found) continue;
+            const text = (found.message ?? "").trim();
+            if (!text) continue;
+            const stepReplies = item.stored.stepReplies;
+            if (!stepReplies) continue;
+            stepReplies[item.signInIndex] = text;
+            if (item.stored.stepCallbackOnly) item.stored.stepCallbackOnly[item.signInIndex] = false;
+            if (!item.stored.replyText) item.stored.replyText = oneLine(text);
+            if (!item.stored.replyFullText) item.stored.replyFullText = text;
+            if (!item.stored.allReplies.includes(text)) item.stored.allReplies = [...item.stored.allReplies, text];
+            item.stored.replyBackfilled = true;
+            await this.store.setJson(`run:${item.task.id}:outcome`, item.stored);
+            await this.store
+              .addLog({
+                taskId: item.task.id,
+                taskName: item.task.name,
+                at: Date.now(),
+                ok: true,
+                level: "info",
+                message: `收尾补读：补上晚到的回复「${oneLine(text, 60)}」`,
+                detail: null,
+                source: "system",
+              })
+              .catch(() => undefined);
+          } catch (error) {
+            await this.store
+              .addLog({
+                taskId: item.task.id,
+                taskName: item.task.name,
+                at: Date.now(),
+                ok: false,
+                level: "warn",
+                message: `收尾补读失败：${errorMessage(error)}`,
+                detail: null,
+                source: "system",
+              })
+              .catch(() => undefined);
+          }
+        }
+      });
+    } catch {
+      // 补读整体失败（连不上 Telegram 等）不影响 finalize 合并汇总
+    }
+  }
+
+  /**
    * POST /api/finalize-run：把已落库的执行结果合并进当天全量汇总（轻请求，不跑任务、不续费）。
    * 结果来源是 runSingleTask 每次写下的 run:${id}:outcome + tasks 行的 last_*（recordRun），
    * 所以 tick 里续费中途断了、甚至 tick 本身没跑完，汇总也能重建；mergeDailySummary 本身幂等
@@ -2136,6 +2245,9 @@ export class AgentService {
       });
       picked.push(task);
     }
+    // 收尾补读：签到回复为空的任务，从 peer 近期消息里补一条晚到的文字回复；
+    // 补上的 outcome 再进汇总，面板 ingest 后才能显示
+    await this.backfillLateReplies(picked, preloaded);
     const results = await this.collectRunResults(picked, logs, [], runStartMs, preloaded);
     if (!results.length) return { ok: true, date, merged: 0 };
     await this.mergeDailySummary(date, runStartMs, this.toSummaryResults(results));
