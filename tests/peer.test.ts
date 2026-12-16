@@ -1,7 +1,7 @@
 /** 目标类型识别 + 取「最后一步之后对方回的第一条」 */
 import assert from "node:assert/strict";
 import { test } from "./harness.ts";
-import { classifyPeer, pickFirstPeerReply } from "../src/telegram/executor.ts";
+import { classifyPeer, mentionEntities, pickFirstPeerReply } from "../src/telegram/executor.ts";
 
 test("classifyPeer：机器人 / 用户 / 群组 / 频道", () => {
   assert.equal(classifyPeer({ className: "User", bot: true }), "bot");
@@ -74,4 +74,14 @@ test("formatReply：超长按字符截断并带省略号", () => {
   const text = formatReply("字".repeat(300), 20);
   assert.equal(text.length, 21);
   assert.ok(text.endsWith("…"));
+});
+
+test("mentionEntities：@username 生成真艾特实体，邮箱不误伤", () => {
+  const [e] = mentionEntities("@example_bot 签到");
+  assert.equal(e.offset, 0);
+  assert.equal(e.length, 12);
+  const [e2] = mentionEntities("签到 @example_bot");
+  assert.equal(e2.offset, 3);
+  assert.equal(mentionEntities("每日签到").length, 0);
+  assert.equal(mentionEntities("联系 a@example.com").length, 0);
 });

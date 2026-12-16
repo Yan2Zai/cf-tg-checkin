@@ -38,6 +38,9 @@ push 后 `.github/workflows/release.yml` 会自动：跑检查 →（只有 `ver
 
 ## [Unreleased]
 
+- fix(executor)：文本步里的 @username 带 mention 实体发送（0.27.16）
+  - 群里靠艾特触发的机器人只认真艾特，纯文本 @ 不保证被识别。文本步（及没回音重发）发送时为 @username 显式构造 MessageEntityMention 实体；邮箱地址不误伤，无 @ 的文本不变。
+
 - fix(finalize)：收尾补读晚到的签到文字回复（0.27.15）
   - 机器人回包比执行器收尾晚到几秒时，run 记录里 reply 是空的，面板只能显示「bot 未返回文字消息」：花海云 12-04 夜跑，/checkin 发出 33 秒后 bot 才回「签到成功，获得 175 MB 流量」，执行器 31.8 秒收尾、晚了约 1 秒没赶上。现 finalize 时给签到回复为空的单目标任务回读一次 peer 近期消息，把任务开始后、收尾后 120 秒内到达的第一条对方文字消息补进签到步回复（只读不写 Telegram，自己发的命令不算，myinfo 回复不动）；补上的文字进 run 记录与汇总，面板 ingest 后显示。via 仍记原来的「按钮点击」。没任务需要补读时 finalize 不连 Telegram，保持轻请求。
 

@@ -77,6 +77,27 @@ export function formatReply(text: string, limit = 2000): string {
   return flat.length > limit ? `${flat.slice(0, limit)}…` : flat;
 }
 
+/**
+ * 文本里的 @username 必须带上 mention 实体才是真艾特。
+ * parseMode: false 发纯文本时不保证服务端自动识别，群里靠艾特触发的
+ * 机器人（如 @example_bot 签到）可能收不到，所以显式构造实体。
+ * offset / length 按 UTF-16 代码单元计，与 JS 字符串下标一致。
+ */
+export function mentionEntities(text: string): Api.MessageEntityMention[] {
+  const entities: Api.MessageEntityMention[] = [];
+  const re = /(^|[^\w@])(@[A-Za-z][A-Za-z0-9_]{4,31})/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    entities.push(
+      new Api.MessageEntityMention({
+        offset: m.index + m[1].length,
+        length: m[2].length,
+      }),
+    );
+  }
+  return entities;
+}
+
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
 }
@@ -916,9 +937,11 @@ export async function executeTask(
             fail(`步骤${stepNo} 内容为空，跳过`, "warn");
             break;
           }
+          const entities = mentionEntities(text);
           const sentMessage = (await client.sendMessage(entity as never, {
             message: text,
             parseMode: false,
+            formattingEntities: entities.length ? entities : undefined,
             replyTo: task.target.threadId ?? task.threadId ?? undefined,
           })) as Api.Message;
           if (sentMessage?.id) {
@@ -1102,9 +1125,11 @@ export async function executeTask(
         if (!found && step.type === "text" && task.steps[index + 1]?.type === "click") {
           const retryText = step.text ?? "";
           if (retryText) {
+            const retryEntities = mentionEntities(retryText);
             const retryMessage = (await client.sendMessage(entity as never, {
               message: retryText,
               parseMode: false,
+              formattingEntities: retryEntities.length ? retryEntities : undefined,
               replyTo: task.target.threadId ?? task.threadId ?? undefined,
             })) as Api.Message;
             if (retryMessage?.id) {
