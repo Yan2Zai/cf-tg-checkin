@@ -5,9 +5,10 @@
  * 读不到时再发命令现读一次（/myinfo 或 /profile）
  * → 余额达标且今天没续过 → 发 /shop 找续费按钮（按钮在 /start 菜单上时配 menuPath 走 /start，
  * 空数组表示不用再点子菜单）点下去
- * → 有二次确认弹窗就点确认 → 按成功/失败关键词定胜负，含糊时直接报 click-sent-unclear；
- * 续费成功后重读一次信息命令，取续费后的余额与有效期供面板显示（胜负已由关键词定，
- * 这次重读不是核验）。
+ * → 有二次确认弹窗就点确认 → 按机器人回复的成功/失败关键词定胜负；
+ * 点击弹窗超时（BOT_RESPONSE_TIMEOUT）且回复含糊时，重读余额核验：
+ * 扣了费算续上，余额没动就完整重试一次，读不到余额不敢重试、报 click-sent-unclear。
+ * 续费成功后重读一次信息命令，取续费后的余额与有效期供面板显示。
  *
  * 现读到的信息回复随结果带回（infoReply），上层在面板 myinfoReply 为空或只有回调时
  * 用它补上，免得同一个命令为续费再发一次。
@@ -132,6 +133,22 @@ function oneLine(text: string, limit = 200): string {
     .replace(/[ \t]{2,}/g, " ")
     .trim()
     .slice(0, limit);
+}
+
+/** 压成一行但保留尾部：执行详情的开头是菜单原文，按钮步在尾部，截头会把关键行截掉 */
+function oneLineTail(text: string, limit = 200): string {
+  const flat = String(text ?? "")
+    .replace(/\s*\n+\s*/g, " / ")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+  return flat.length > limit ? `…${flat.slice(-limit)}` : flat;
+}
+
+/** 续费结果的 detail：有机器人回复就以回复开头（推送取首行），再附执行详情尾部 */
+function renewDetail(reply: string, detail: string): string {
+  const head = oneLine(reply, 120);
+  const tail = oneLineTail(detail, head ? 80 : 200);
+  return head ? (tail ? `${head} / ${tail}` : head) : tail;
 }
 
 /** 拼一个仅供 executeTask 用的合成任务（只填执行器会读的字段）。
@@ -259,71 +276,121 @@ export async function runRenewal(
     return fail("balance-below-threshold", `读余额：余额 ${balance} 小于阈值 ${minBalance}`, before.days);
   }
 
-  // 2. 找续费按钮：配了菜单路径就先 /start 逐级点进去（空数组表示按钮就在 /start 菜单上，
-  //    不用再点子菜单）；没配才发 /shop（有些机器人没有 /shop 这个命令）
-  const steps: Task["steps"] = [];
-  if (renewal.menuPath) {
-    steps.push({ type: "text", text: "/start" });
-    for (const menu of renewal.menuPath) steps.push({ type: "click", text: menu });
-  } else {
-    steps.push({ type: "text", text: "/shop" });
+  // 2. 找续费按钮并点下去：配了菜单路径就先 /start 逐级点进去（空数组表示按钮就在
+  //    /start 菜单上，不用再点子菜单）；没配才发 /shop（有些机器人没有 /shop 这个命令）。
+  //    定胜负只看机器人回复，不看执行详情——详情里有我们自己的日志词（如「点击失败」），
+  //    混进去会把含糊误判成没续上。
+  interface Attempt {
+    reply: string;
+    detail: string;
+    decided: "renewed" | "not-renewed" | "unclear";
+    /** 点击送达但弹窗超时没回应（BOT_RESPONSE_TIMEOUT） */
+    unanswered: boolean;
   }
-  steps.push({ type: "click", text: button });
-  const shopTask = syntheticTask(task, steps, []);
-  let outcome: ExecuteOutcome;
-  try {
-    outcome = await executeTask(client, shopTask, {
-      hooks: deps.hooks,
-      entity,
-      pollIntervalMs: deps.pollIntervalMs,
-      stepWaitMs: deps.stepWaitMs,
-    });
-  } catch (error) {
-    return fail("failed", `找按钮：续费执行失败：${error instanceof Error ? error.message : String(error)}`);
-  }
-  const afterClick = `${outcome.replyFullText ?? outcome.replyText ?? ""}\n${outcome.detail ?? ""}`;
-  if (!outcome.ok && !afterClick.trim()) {
-    return fail("no-shop-reply", `找按钮：没有找到续费按钮「${button}」`);
-  }
-  // 3. 二次确认：弹窗里有「确认」就再点一次确认按钮
-  if (afterClick.includes("确认")) {
-    const confirmTask = syntheticTask(task, [{ type: "click", text: "确认" }], []);
+  const attemptOnce = async (): Promise<Attempt | RenewalResult> => {
+    const steps: Task["steps"] = [];
+    if (renewal.menuPath) {
+      steps.push({ type: "text", text: "/start" });
+      for (const menu of renewal.menuPath) steps.push({ type: "click", text: menu });
+    } else {
+      steps.push({ type: "text", text: "/shop" });
+    }
+    steps.push({ type: "click", text: button });
+    let outcome: ExecuteOutcome;
     try {
-      const confirmOutcome = await executeTask(client, confirmTask, {
+      outcome = await executeTask(client, syntheticTask(task, steps, []), {
         hooks: deps.hooks,
         entity,
         pollIntervalMs: deps.pollIntervalMs,
         stepWaitMs: deps.stepWaitMs,
       });
-      const confirmText = `${confirmOutcome.replyFullText ?? confirmOutcome.replyText ?? ""}\n${confirmOutcome.detail ?? ""}`;
-      const decided = classifyRenewReply(confirmText);
-      if (decided === "renewed") {
-        await deps.store.setKv(renewedKey, today);
-        const refreshed = await refreshInfoAfterRenewal(client, task, deps, entity, infoCommand);
-        if (refreshed) freshInfoReply = refreshed;
-        return fail("renewed", oneLine(confirmText));
-      }
-      if (decided === "not-renewed") {
-        return fail("not-renewed", oneLine(confirmText));
-      }
-    } catch {
-      /* 确认点不上也不再重读：重读会再发一次 info 命令，直接报含糊 */
+    } catch (error) {
+      return fail("failed", `找按钮：续费执行失败：${error instanceof Error ? error.message : String(error)}`);
     }
-  } else {
-    const decided = classifyRenewReply(afterClick);
-    if (decided === "renewed") {
+    let reply = outcome.replyFullText ?? outcome.replyText ?? "";
+    let detail = outcome.detail ?? "";
+    if (!outcome.ok && !reply.trim() && !detail.trim()) {
+      return fail("no-shop-reply", `找按钮：没有找到续费按钮「${button}」`);
+    }
+    // 二次确认：回复（或菜单详情）里有「确认」就再点一次确认按钮
+    if (`${reply}\n${detail}`.includes("确认") && classifyRenewReply(reply) === "unclear") {
+      try {
+        const confirmOutcome = await executeTask(
+          client,
+          syntheticTask(task, [{ type: "click", text: "确认" }], []),
+          { hooks: deps.hooks, entity, pollIntervalMs: deps.pollIntervalMs, stepWaitMs: deps.stepWaitMs },
+        );
+        reply = confirmOutcome.replyFullText ?? confirmOutcome.replyText ?? reply;
+        detail = `${detail}\n${confirmOutcome.detail ?? ""}`;
+      } catch {
+        /* 确认点不上就按含糊处理，下面统一收尾 */
+      }
+    }
+    return {
+      reply,
+      detail,
+      decided: classifyRenewReply(reply),
+      unanswered: detail.includes("BOT_RESPONSE_TIMEOUT"),
+    };
+  };
+
+  const finishRenewed = async (detailText: string): Promise<RenewalResult> => {
+    await deps.store.setKv(renewedKey, today);
+    const refreshed = await refreshInfoAfterRenewal(client, task, deps, entity, infoCommand);
+    if (refreshed) freshInfoReply = refreshed;
+    return fail("renewed", detailText);
+  };
+
+  /**
+   * 点击弹窗超时、回复又定不了胜负时，重读一次余额核验：扣了费（或有效期延了）
+   * 就是续上了；余额没动说明这次点击没被处理，可以安全重试一次；
+   * 读不到余额则不敢重试（怕重复扣费），按含糊报。
+   */
+  const verifyByBalance = async (): Promise<"renewed" | "unchanged" | "unknown"> => {
+    const refreshed = await refreshInfoAfterRenewal(client, task, deps, entity, infoCommand);
+    if (!refreshed) return "unknown";
+    freshInfoReply = refreshed;
+    const afterBalance = parseBalance(refreshed);
+    const afterState = parseRenewState(refreshed);
+    const cost = renewalCost(button);
+    const deducted = afterBalance !== null && balance - afterBalance >= (cost ?? 1);
+    const extended = Boolean(before.exp && afterState.exp && afterState.exp > before.exp);
+    if (deducted || extended) return "renewed";
+    return afterBalance !== null && afterBalance >= balance ? "unchanged" : "unknown";
+  };
+
+  let attempt = await attemptOnce();
+  if (!("decided" in attempt)) return attempt;
+  if (attempt.decided === "renewed") return finishRenewed(renewDetail(attempt.reply, attempt.detail));
+  if (attempt.decided === "not-renewed") {
+    return fail("not-renewed", renewDetail(attempt.reply, attempt.detail));
+  }
+  if (attempt.unanswered) {
+    const verified = await verifyByBalance();
+    if (verified === "renewed") {
       await deps.store.setKv(renewedKey, today);
-      const refreshed = await refreshInfoAfterRenewal(client, task, deps, entity, infoCommand);
-      if (refreshed) freshInfoReply = refreshed;
-      return fail("renewed", oneLine(afterClick));
+      return fail("renewed", `点按钮：弹窗超时后重读余额已扣费，续上了 / ${oneLineTail(attempt.detail, 80)}`);
     }
-    if (decided === "not-renewed") {
-      return fail("not-renewed", oneLine(afterClick));
+    if (verified === "unchanged") {
+      // 余额没动：上一次点击没被机器人处理，再完整试一次（新菜单、新点击）
+      attempt = await attemptOnce();
+      if (!("decided" in attempt)) return attempt;
+      if (attempt.decided === "renewed") return finishRenewed(renewDetail(attempt.reply, attempt.detail));
+      if (attempt.decided === "not-renewed") {
+        return fail("not-renewed", renewDetail(attempt.reply, attempt.detail));
+      }
+      if (attempt.unanswered && (await verifyByBalance()) === "renewed") {
+        await deps.store.setKv(renewedKey, today);
+        return fail("renewed", `点按钮：重试弹窗超时后重读余额已扣费，续上了 / ${oneLineTail(attempt.detail, 80)}`);
+      }
     }
   }
 
-  // 含糊：点击已发出但关键词定不了胜负，直接报含糊，不重读核验
-  return fail("click-sent-unclear", "点按钮：点击已发出，但没确认到是否续上");
+  // 含糊：点击已发出但关键词定不了胜负，直接报含糊（弹窗超时的已在上面核验过）
+  return fail(
+    "click-sent-unclear",
+    `点按钮：点击已发出，但没确认到是否续上 / ${oneLineTail(attempt.detail, 120)}`,
+  );
 }
 
 /** 续费成功后推送里要用的扣费数（与 tg-signer 的续费成本一致） */

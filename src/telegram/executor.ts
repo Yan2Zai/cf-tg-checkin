@@ -651,18 +651,54 @@ async function waitForPeerReply(
   return null;
 }
 
+/**
+ * 点击已送达但弹窗没回应时，等机器人的后续动静：新发一条文字消息，
+ * 或原地编辑被点的那条消息（正文变了）。两者都算这步的回复。
+ */
+async function waitForClickFollowUp(
+  client: TelegramClient,
+  entity: EntityLike,
+  afterId: number,
+  editedId: number,
+  editedTextBefore: string,
+  deadline: number,
+  hooks: ExecHooks,
+  options: { pollIntervalMs: number },
+): Promise<{ id: number; text: string } | null> {
+  while (true) {
+    let messages: Api.Message[] = [];
+    try {
+      messages = await fetchRecent(client, entity);
+    } catch (error) {
+      hooks.log("warn", `拉取消息失败：${errorMessage(error)}`);
+    }
+    const reply = pickFirstPeerReply(messages, afterId);
+    if (reply && (reply.message ?? "").trim()) return { id: reply.id, text: (reply.message ?? "").trim() };
+    const edited = messages.find((message) => message.id === editedId && !message.out);
+    const editedText = (edited?.message ?? "").trim();
+    if (edited && editedText && editedText !== editedTextBefore) {
+      return { id: edited.id, text: editedText };
+    }
+    if (Date.now() >= deadline) return null;
+    await sleep(Math.min(options.pollIntervalMs, Math.max(0, deadline - Date.now())));
+  }
+}
+
 interface ClickOutcome {
   /** 写进步骤日志的说明 */
   note: string;
   /** 机器人通过 callback 弹窗给出的文本（用于最终回复与关键词判定） */
   callbackText: string | null;
+  /** 点击已送达、但机器人没在时限内回应弹窗（BOT_RESPONSE_TIMEOUT）：
+   * 不是点击没发出去，后续可能还有文字消息或原地编辑，要等一等再定性 */
+  unanswered?: boolean;
 }
 
 async function clickWithTeleprotoHelper(
   message: Api.Message,
   button: ButtonInfo,
 ): Promise<ClickOutcome | null> {
-  const grid = (message as unknown as { buttons?: Array<Array<{ text?: string; click?: () => Promise<unknown> }>> }).buttons;
+  const grid = (message as unknown as { buttons?: Array<Array<{ text?: string; click?: (options: { sharePhone?: boolean }) => Promise<unknown> }>> }).buttons;
   if (!Array.isArray(grid) || !grid.length) return null;
 
   const flat = grid.flat().filter(Boolean);
@@ -674,7 +710,13 @@ async function clickWithTeleprotoHelper(
   if (!target || typeof target.click !== "function") return null;
 
   try {
-    const result = (await target.click()) as { message?: string } | undefined;
+    // teleproto 的 click() 要一个选项对象（解构 sharePhone），不传直接抛错，
+    // 兜底点击永远发不出去；传空对象走默认（不分享手机号）。
+    const result = (await target.click({})) as { message?: string } | null | undefined;
+    if (result === null) {
+      // teleproto 内部把 BOT_RESPONSE_TIMEOUT 转成 null：点击已送达、弹窗没回应
+      return { note: "机器人未在时限内回应弹窗（BOT_RESPONSE_TIMEOUT），点击已送达", callbackText: null, unanswered: true };
+    }
     const text = result && typeof result === "object" && result.message ? String(result.message).slice(0, 200) : "";
     return { note: text ? `机器人回应：${text}` : "", callbackText: text || null };
   } catch (error) {
@@ -701,11 +743,21 @@ async function clickButton(
       const text = answer?.message ? String(answer.message).slice(0, 200) : "";
       return { note: text ? `机器人回应：${text}` : "", callbackText: text || null };
     } catch (error) {
+      if (errorMessage(error).includes("BOT_RESPONSE_TIMEOUT")) {
+        // 机器人收到了回调、只是没在时限内 answerCallbackQuery：点击已经送达，
+        // 不能当点击没发出去再点一次（购买类按钮会重复扣费），等后续消息定性。
+        return {
+          note: "机器人未在时限内回应弹窗（BOT_RESPONSE_TIMEOUT），点击已送达",
+          callbackText: null,
+          unanswered: true,
+        };
+      }
       const fallback = await clickWithTeleprotoHelper(message, button);
       if (fallback !== null) {
         return {
           note: `直接调用失败（${errorMessage(error)}），改用 teleproto 助手：${fallback.note || "已点击"}`,
           callbackText: fallback.callbackText,
+          unanswered: fallback.unanswered,
         };
       }
       throw error;
@@ -721,7 +773,7 @@ async function clickButton(
   if (button.kind === "switch") return { note: `「${button.text}」是 switch_inline 按钮，跳过`, callbackText: null };
   const fallback = await clickWithTeleprotoHelper(message, button);
   if (fallback !== null) {
-    return { note: `类型未识别，改用 teleproto 助手：${fallback.note || "已点击"}`, callbackText: fallback.callbackText };
+    return { note: `类型未识别，改用 teleproto 助手：${fallback.note || "已点击"}`, callbackText: fallback.callbackText, unanswered: fallback.unanswered };
   }
 
   // 最后兜底：当成普通键盘按钮，把文本发出去（多数机器人靠文本匹配）
@@ -1014,6 +1066,7 @@ export async function executeTask(
             note("warn", `原始 markup：${describeRawMarkup(candidate.message)}`);
             break;
           }
+          const buttonTextBefore = (buttonMessage.message ?? "").trim();
           const click = await clickButton(client, entity, buttonMessage, button);
           note("info", `步骤${stepNo} 点击「${button.text}」`);
           if (click.note) note("info", `步骤${stepNo} ${click.note}`);
@@ -1023,6 +1076,30 @@ export async function executeTask(
             stepStates[index].callback = click.callbackText;
           }
           cursorId = Math.max(cursorId, buttonMessage.id, candidate.message.id);
+
+          // 点击已送达、弹窗没回应：机器人可能还在处理，等满一个 stepWait 看
+          // 后续文字消息或原地编辑，不能只短补抓 3 秒就当没下文。
+          if (click.unanswered) {
+            const followUp = await waitForClickFollowUp(
+              client,
+              entity,
+              cursorId,
+              buttonMessage.id,
+              buttonTextBefore,
+              Math.min(stepWaitDeadline(), interactiveDeadline(), deadline),
+              hooks,
+              { pollIntervalMs: Math.min(pollIntervalMs, 1000) },
+            );
+            if (followUp) {
+              stepStates[index].reply = followUp.text;
+              cursorId = Math.max(cursorId, followUp.id);
+              noteReply("info", `步骤${stepNo} 收到后续${peerLabel}回复 #${followUp.id}：`, followUp.text);
+            } else {
+              note("warn", `步骤${stepNo} 点击后没有等到后续消息`);
+            }
+            interactive = null;
+            break;
+          }
 
           // 点完之后机器人通常是「新发一条消息」或「原地编辑同一条消息」。
           // 还有下一步时才需要等新菜单；最后一步只短暂补抓，避免白等一整轮。

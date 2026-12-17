@@ -210,6 +210,97 @@ test("runRenewal：点击含糊时不再重读 /myinfo，直接报 click-sent-un
   assert.ok(sent.includes("/shop"), "找按钮时照旧发 /shop");
 });
 
+/**
+ * 假 client：点续费按钮时按序抛 BOT_RESPONSE_TIMEOUT / 回成功弹窗；
+ * /myinfo 按调用顺序回给定的余额回复。
+ */
+function renewClientWithCallbackTimeout(
+  infoReplies: string[],
+  sentLog: string[],
+  invokeResults: Array<"timeout" | "success">,
+) {
+  const history: Array<{ id: number; out: boolean; message: string; replyMarkup?: unknown }> = [
+    { id: 100, out: false, message: "旧消息" },
+  ];
+  let nextId = 101;
+  let infoCalls = 0;
+  let invokeCalls = 0;
+  return {
+    async getEntity() {
+      return { id: 1, username: "example_bot", className: "User", bot: true };
+    },
+    async getMessages() {
+      return history.slice();
+    },
+    async sendMessage(_entity: unknown, params: { message: string }) {
+      sentLog.push(params.message);
+      const id = nextId++;
+      history.push({ id, out: true, message: params.message });
+      if (params.message === "/myinfo" || params.message === "/profile") {
+        const reply = infoReplies[Math.min(infoCalls, infoReplies.length - 1)];
+        infoCalls++;
+        if (reply) history.push({ id: nextId++, out: false, message: reply });
+      }
+      if (params.message === "/shop") {
+        history.push({
+          id: nextId++,
+          out: false,
+          message: "积分商城",
+          replyMarkup: { rows: [{ buttons: [{ text: "积分续期30天", data: Buffer.from("x") }] }] },
+        });
+      }
+      return { id };
+    },
+    async invoke() {
+      const result = invokeResults[Math.min(invokeCalls, invokeResults.length - 1)];
+      invokeCalls++;
+      if (result === "timeout") {
+        const error = new Error("BOT_RESPONSE_TIMEOUT") as Error & { errorMessage?: string };
+        error.errorMessage = "BOT_RESPONSE_TIMEOUT";
+        throw error;
+      }
+      history.push({ id: nextId++, out: false, message: "续费成功，有效期至 2027-03-16" });
+      return { message: "续费成功，有效期至 2027-03-16" };
+    },
+    async getInputEntity() {
+      return { id: 1 };
+    },
+    async deleteMessages() {
+      return undefined;
+    },
+    get connected() {
+      return true;
+    },
+  };
+}
+
+test("runRenewal：点击弹窗超时且余额没动时，完整重试一次续上", async () => {
+  const sent: string[] = [];
+  // 续费前 1000 → 超时后核验仍 1000（没扣费）→ 重试成功 → 重读 600
+  const client = renewClientWithCallbackTimeout(
+    ["积分余额：1000\n到期时间 2027-02-14", "积分余额：1000\n到期时间 2027-02-14", "积分余额：600\n到期时间 2027-03-16"],
+    sent,
+    ["timeout", "success"],
+  );
+  const result = await runRenewal(client as never, renewTask(), renewDeps as never);
+  assert.equal(result.outcome, "renewed");
+  assert.equal(sent.filter((m) => m === "/shop").length, 2, "余额没动时应重新发 /shop 重试一次");
+});
+
+test("runRenewal：点击弹窗超时但余额已扣费时，直接算续上、不重试", async () => {
+  const sent: string[] = [];
+  // 续费前 1000 → 超时后核验 600（已扣 400）→ 续上了，不再点第二次
+  const client = renewClientWithCallbackTimeout(
+    ["积分余额：1000\n到期时间 2027-02-14", "积分余额：600\n到期时间 2027-03-16"],
+    sent,
+    ["timeout"],
+  );
+  const result = await runRenewal(client as never, renewTask(), renewDeps as never);
+  assert.equal(result.outcome, "renewed");
+  assert.equal(sent.filter((m) => m === "/shop").length, 1, "已扣费时不该再点第二次");
+  assert.ok(result.detail.includes("已扣费"), "详情应写明是重读余额核验出已扣费");
+});
+
 /* ---------- 续费成功后重读信息命令 + 合成任务步间等待 ---------- */
 
 /**
